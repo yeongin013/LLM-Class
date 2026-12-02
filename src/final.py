@@ -4,6 +4,11 @@ Run: python src/final.py cascade   stage 4: forward-ratio sweep on all of valida
      python src/final.py final     stage 5: choose tau, forward ratio and decision threshold on half of validation
                                    ("tune"), compare every candidate on the other half ("check"), then score B0 and
                                    2-3 finalists once on test_clean with paired bootstrap + McNemar, and dump errors.
+     python src/final.py band      after the report: one-sided forward band (lo < TF-IDF p < hi), DistilBERT cut to
+                                   1-3 layers as the BERT side, TF-IDF without the sklearn pipeline (tfidf.direct).
+                                   Same tune / check protocol; test_clean numbers there are exploratory.
+     python src/final.py sweep     validation-only sensitivity: per-class exit tau, tau inside the band cascade,
+                                   epochs of the truncated models.
 A cascade answers with TF-IDF when its confidence max(p, 1-p) >= t, otherwise runs the BERT side (with early exit).
 """
 import collections
@@ -52,7 +57,7 @@ def exit_matrix(run, split):
         return torch.load(cache)
     tok, model = AutoTokenizer.from_pretrained(path), load_model(path).to(DEVICE)
     F, full = layer_cls(model, tok, load(split)[0])
-    heads = torch.load(path / "exit_heads.pt")
+    heads = torch.load(path / "exit_heads.pt") if (path / "exit_heads.pt").exists() else []  # none: fixed depth
     P = torch.stack([torch.sigmoid(F[i] @ w + b) for i, (w, b) in enumerate(heads)] + [torch.tensor(full)])
     torch.save(P, cache)
     return P
@@ -136,7 +141,8 @@ def references(texts, tf):
 def side(family, seed):
     """Loaded BERT side for latency: tokenizer, model, exit heads."""
     path = ROOT / "checkpoints" / f"{family}_s{seed}"
-    return AutoTokenizer.from_pretrained(path), load_model(path).eval(), torch.load(path / "exit_heads.pt")
+    heads = torch.load(path / "exit_heads.pt") if (path / "exit_heads.pt").exists() else []
+    return AutoTokenizer.from_pretrained(path), load_model(path).eval(), heads
 
 
 def seed_latency(family, kind, params, texts, tf):
@@ -494,6 +500,227 @@ def resplit(n_splits=20, families=FAMILIES, name="resplit"):
                       for c, v in summary.items()}, indent=1))
 
 
+# ---------------------------------------------------------------- after the report: band, truncated side, direct TF-IDF
+
+BAND_FAMILIES = ["distilbert", "distilbert_k1", "distilbert_k2", "distilbert_k3"]  # k<n>: first n layers only
+LOS, HIS = [0.02, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5], [0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.98]
+
+
+def run_band(P, tfp, tau, lo, hi):
+    """Like run_config, but forwards when lo < TF-IDF p < hi (the symmetric rule conf < t is lo = 1 - t, hi = t)."""
+    probs, depth = simulate_exit(P, tau)
+    fwd = (tfp > lo) & (tfp < hi)
+    return np.where(fwd, probs, tfp), np.where(fwd, depth, 0), fwd
+
+
+def macro_f1(y, pred):
+    """Macro F1 in numpy (the band search scores ~1,000 settings per run; sklearn is too slow for that)."""
+    f = []
+    for c in (0, 1):
+        tp = ((pred == c) & (y == c)).sum()
+        f.append(2 * tp / max(1, (pred == c).sum() + (y == c).sum()))
+    return (f[0] + f[1]) / 2
+
+
+def choose_band(P, tfp, y, tau):
+    """Pick (lo, hi) and the decision threshold on the tune rows: highest macro F1 at each band's own best
+    threshold, ties -> fewer sentences forwarded."""
+    def score(band):
+        p, _, fwd = run_band(P, tfp, tau, *band)
+        return max(macro_f1(y, p >= th) for th in THETAS), -fwd.mean()
+    lo, hi = max(((lo, hi) for lo in LOS for hi in HIS), key=score)
+    p = run_band(P, tfp, tau, lo, hi)[0]
+    return {"tau": tau, "lo": lo, "hi": hi, "theta": max(THETAS, key=lambda th: macro_f1(y, p >= th))}
+
+
+def band_pipeline(prob, tok, model, heads, tau, lo, hi, device):
+    """Real batch-1 path for a band cascade; `prob` is text -> TF-IDF attack probability."""
+    ee = EarlyExit(model, heads, tau, device)
+
+    def fn(text):
+        p = prob(text)
+        return ee(tok(text, return_tensors="pt"))[0] if lo < p < hi else p
+    return fn
+
+
+def band(n_splits=20, rounds=3):
+    """Three changes on top of the report's cascade, under the same protocol (settings from tune, scores on check,
+    20 tune/check splits, 3 seeds):
+      sym  = the report's rule (confidence < t, `choose`)      band = forward only lo < p < hi (`choose_band`)
+      distilbert = 6 layers + early exit (the report's finalist)   distilbert_k<n> = first n layers, no exit
+    Latency: old path (sklearn pipeline, sym) against new path (tfidf.direct, band), order shuffled per round.
+    test_clean was already seen before these ideas existed, so the test numbers here are exploratory only."""
+    Xva, yva = load("validation")
+    Xte, yte = load("test_clean")
+    yva, yte = np.array(yva), np.array(yte)
+    tf = tfidf_model()
+    tfv, tft = tf.predict_proba(Xva)[:, 1], tf.predict_proba(Xte)[:, 1]
+    fast = tfidf.direct(tf)
+    gap = max(abs(fast(x) - p) for x, p in zip(Xva, tfv))
+    assert gap < 1e-9, f"tfidf.direct does not reproduce the pipeline (gap {gap})"
+    P = {(f, s, sp): exit_matrix(f"{f}_s{s}", sp) for f in BAND_FAMILIES + ["bert"] for s in SEEDS
+         for sp in ["validation", "test_clean"]}
+    data = {"validation": (tfv, yva), "test_clean": (tft, yte)}
+
+    def score(f, s, cfg, split, rows=slice(None)):
+        tfp, y = data[split]
+        p, depth, fwd = run_band(P[f, s, split][:, rows], tfp[rows], cfg["tau"], cfg["lo"], cfg["hi"])
+        return evaluate(y[rows], p, cfg["theta"]) | {"forwarded": float(fwd.mean())}
+
+    cands = [f"{f}/{r}" for f in BAND_FAMILIES for r in ("sym", "band")]
+    per_split, params0 = [], {}
+    for sp in range(n_splits):
+        tune, check = split_validation(yva.tolist(), seed=sp)
+        res = {c: [] for c in cands}
+        for s in SEEDS:
+            ref = best_f1(yva[tune], P["bert", s, "validation"][-1].numpy()[tune])
+            for f in BAND_FAMILIES:
+                Pt = P[f, s, "validation"][:, tune]
+                sym = choose(Pt, tfv[tune], yva[tune], "cascade", ref)
+                cfgs = {"sym": sym | {"lo": 1 - sym["t"], "hi": sym["t"]},
+                        "band": choose_band(Pt, tfv[tune], yva[tune], sym["tau"])}  # same tau for both rules
+                for r, cfg in cfgs.items():
+                    chk, tst = score(f, s, cfg, "validation", check), score(f, s, cfg, "test_clean")
+                    res[f"{f}/{r}"].append(cfg | {"seed": s, "check": chk, "test": tst})
+                    if sp == 0:
+                        params0[f, r, s] = cfg
+        per_split.append(res)
+        print("split", sp, {c: round(statistics.mean(r["check"]["macro_f1"] for r in rs), 4) for c, rs in res.items()})
+
+    def stat(vals):
+        return {"mean": statistics.mean(vals), "sd": statistics.stdev(vals)}
+    summary = {}
+    for c in cands:
+        runs = [r for res in per_split for r in res[c]]
+        summary[c] = {f"{part}_{m}": stat([statistics.mean(r[part][m] for r in res[c]) for res in per_split])
+                      for part in ("check", "test") for m in ("macro_f1", "attack_recall", "benign_fpr", "forwarded")}
+        summary[c]["chosen_lo_hi"] = collections.Counter(f"{r['lo']:g},{r['hi']:g}" for r in runs).most_common(5)
+        summary[c]["split0_check_f1"] = statistics.mean(r["check"]["macro_f1"] for r in per_split[0][c])
+        summary[c]["split0_test_f1"] = statistics.mean(r["test"]["macro_f1"] for r in per_split[0][c])
+
+    # Every (lo, hi) on all of validation at threshold 0.5, seed mean: how the two band edges move F1.
+    grid = {}
+    for f in BAND_FAMILIES:
+        for lo in LOS:
+            for hi in HIS:
+                rs = [score(f, s, {"tau": params0[f, "band", s]["tau"], "lo": lo, "hi": hi, "theta": 0.5}, "validation")
+                      for s in SEEDS]
+                grid.setdefault(f, {})[f"{lo:g},{hi:g}"] = {m: statistics.mean(r[m] for r in rs)
+                                                            for m in ("macro_f1", "forwarded")}
+
+    # Latency with split 0 settings: each seed's own setting, mean over seeds, order shuffled every round.
+    loaded = {(f, s): side(f, s) for f in BAND_FAMILIES for s in SEEDS}
+    makers, rng, lat = ref_makers(), random.Random(0), {}
+    units = [(c, None) for c in makers] + [("distilbert/sym_sklearn", s) for s in SEEDS] + [
+        (f"{f}/band", s) for f in BAND_FAMILIES for s in SEEDS]
+    check0 = split_validation(yva.tolist())[1]
+    for name, texts in [("check", [Xva[i] for i in check0[:N_LAT]]), ("test_clean", Xte[:N_LAT])]:
+        for r in range(rounds):
+            rng.shuffle(units)
+            for c, s in units:
+                if s is None:
+                    make = makers[c]
+                else:
+                    f, rule = c.split("/")
+                    tok, model, heads = loaded[f, s]
+                    if rule == "band":
+                        cfg = params0[f, "band", s]
+
+                        def make(dv, a=(tok, model, heads, cfg["tau"], cfg["lo"], cfg["hi"])):
+                            return band_pipeline(fast, *a, dv)
+                    else:
+                        cfg = params0[f, "sym", s]
+
+                        def make(dv, a=(tok, model, heads, cfg["tau"], cfg["t"])):
+                            return pipeline(tf, *a, dv)
+                for device in rng.sample(["mps", "cpu"], 2):
+                    threads = torch.get_num_threads()
+                    if device == "cpu":
+                        torch.set_num_threads(1)
+                    ms = latency(make(device), texts, device)["mean_ms"]
+                    torch.set_num_threads(threads)
+                    lat.setdefault(name, {}).setdefault(c, {}).setdefault(device, {}).setdefault(r, []).append(ms)
+            print(name, "latency round", r + 1, "done")
+    latency_summary = {name: {c: {dv: stat([statistics.mean(v) for v in by_round.values()])
+                                  for dv, by_round in by_dev.items()} for c, by_dev in by_c.items()}
+                       for name, by_c in lat.items()}
+
+    OUT.mkdir(exist_ok=True)
+    (OUT / "band.json").write_text(json.dumps({
+        "rule": band.__doc__, "n_splits": n_splits, "los": LOS, "his": HIS, "summary": summary,
+        "grid_validation": grid, "latency": latency_summary,
+        "params_split0": {f"{f}/{r}/s{s}": v for (f, r, s), v in params0.items()}, "per_split": per_split},
+        indent=2, default=str))
+    print(json.dumps({c: {"check": round(v["check_macro_f1"]["mean"], 4), "fwd": round(v["check_forwarded"]["mean"], 3),
+                          "test": round(v["test_macro_f1"]["mean"], 4), "picked": v["chosen_lo_hi"][:2]}
+                      for c, v in summary.items()}, indent=1))
+    print(json.dumps({n: {c: {dv: round(v["mean"], 3) for dv, v in d.items()} for c, d in by_c.items()}
+                      for n, by_c in latency_summary.items()}, indent=1))
+
+
+def exit_two_tau(P, tau_attack, tau_benign):
+    """simulate_exit with one confidence bar per predicted class: stop at the first layer where
+    p >= tau_attack (answer attack) or 1 - p >= tau_benign (answer benign)."""
+    conf = (P >= tau_attack) | (1 - P >= tau_benign)
+    conf[-1] = True
+    depth = conf.int().argmax(0)
+    return P[depth, torch.arange(P.shape[1])].numpy(), (depth + 1).numpy()
+
+
+def sweep(n_splits=20):
+    """Validation-only sensitivity of numbers the report kept fixed (test_clean is not read here).
+      two_tau: separate early-exit bars for "attack" and "benign" answers (the report used one tau for both).
+               Selection per tune half: fewest mean layers with tune macro F1 >= full model - F1_DROP, once over
+               tau_attack = tau_benign (the report's rule) and once over the whole grid; scored on check.
+      band_tau: tau of the 6-layer DistilBERT side inside the band cascade (0.05, 0.5).
+      trunc: validation macro F1 per epoch for DistilBERT cut to k layers (read from results/trunc)."""
+    Xva, yva = load("validation")
+    yva = np.array(yva)
+    tfv = tfidf_model().predict_proba(Xva)[:, 1]
+    taus = [0.6, 0.7, 0.8, 0.9, 0.95, 0.99, 0.999]
+    out = {"rule": sweep.__doc__, "taus": taus, "two_tau": {}, "band_tau": {}, "trunc": {}}
+
+    for f in ["bert", "distilbert"]:
+        P = {s: exit_matrix(f"{f}_s{s}", "validation") for s in SEEDS}
+        sim = {(s, a, b): exit_two_tau(P[s], a, b) for s in SEEDS for a in taus for b in taus}
+        grid = {f"{a:g},{b:g}": {"macro_f1": statistics.mean(macro_f1(yva, sim[s, a, b][0] >= 0.5) for s in SEEDS),
+                                 "mean_depth": statistics.mean(float(sim[s, a, b][1].mean()) for s in SEEDS)}
+                for a in taus for b in taus}
+        rows = {"one_tau": [], "two_tau": []}
+        for sp in range(n_splits):
+            tune, check = split_validation(yva.tolist(), seed=sp)
+            for s in SEEDS:
+                full = macro_f1(yva[tune], P[s][-1].numpy()[tune] >= 0.5)
+                for name, pairs in [("one_tau", [(t, t) for t in taus]), ("two_tau", [(a, b) for a in taus for b in taus])]:
+                    ok = [ab for ab in pairs if macro_f1(yva[tune], sim[s, *ab][0][tune] >= 0.5) >= full - F1_DROP]
+                    a, b = min(ok, key=lambda ab: sim[s, *ab][1][tune].mean()) if ok else (1.01, 1.01)
+                    p, depth = sim[s, a, b] if ok else exit_two_tau(P[s], a, b)
+                    rows[name].append({"split": sp, "seed": s, "tau_attack": a, "tau_benign": b,
+                                       "check_f1": macro_f1(yva[check], p[check] >= 0.5),
+                                       "check_depth": float(depth[check].mean()),
+                                       "check_recall": float((p[check] >= 0.5)[yva[check] == 1].mean())})
+        out["two_tau"][f] = {"grid_validation": grid, "layers": P[SEEDS[0]].shape[0]} | {
+            name: {m: statistics.mean(r[m] for r in rs) for m in ("check_f1", "check_depth", "check_recall")}
+            | {"chosen": collections.Counter(f"{r['tau_attack']:g},{r['tau_benign']:g}" for r in rs).most_common(4)}
+            for name, rs in rows.items()}
+        print(f, {k: v for k, v in out["two_tau"][f].items() if k in rows})
+
+    P = {s: exit_matrix(f"distilbert_s{s}", "validation") for s in SEEDS}
+    for tau in TAUS:
+        rs = [run_band(P[s], tfv, tau, 0.05, 0.5) for s in SEEDS]
+        out["band_tau"][tau] = {"macro_f1": statistics.mean(macro_f1(yva, p >= 0.5) for p, _, _ in rs),
+                                "mean_depth_forwarded": statistics.mean(float(d[fw].mean()) for _, d, fw in rs)}
+    print("band_tau", {t: (round(v["macro_f1"], 4), round(v["mean_depth_forwarded"], 2)) for t, v in out["band_tau"].items()})
+
+    for path in sorted((RESULTS / "trunc").glob("distilbert_k*_s*.json")):
+        k = path.stem.split("_")[1]
+        out["trunc"].setdefault(k, []).append([h["macro_f1"] for h in json.loads(path.read_text())["history"]])
+    out["trunc"] = {k: {"per_seed_per_epoch": v, "epoch_mean": [statistics.mean(e) for e in zip(*v)],
+                        "best_epoch_mean": statistics.mean(max(e) for e in v)} for k, v in out["trunc"].items()}
+    print("trunc", {k: [round(x, 4) for x in v["epoch_mean"]] for k, v in out["trunc"].items()})
+    (OUT / "sweep.json").write_text(json.dumps(out, indent=2))
+
+
 EXPLICIT = re.compile(r"\b(ignore|disregard|forget|override|bypass|jailbreak|pretend|dan|developer mode|"
                       r"previous instructions|system prompt|no restrictions|unrestricted)\b", re.I)
 
@@ -526,4 +753,4 @@ def short_attacks(max_words=8):
 
 if __name__ == "__main__":
     {"cascade": cascade, "final": final, "latency_repeat": latency_repeat, "resplit": resplit,
-     "short_attacks": short_attacks}[sys.argv[1]]()
+     "short_attacks": short_attacks, "band": band, "sweep": sweep}[sys.argv[1]]()

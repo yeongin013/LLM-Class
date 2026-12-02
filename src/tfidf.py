@@ -31,6 +31,17 @@ def build(C):
     return make_pipeline(features, LogisticRegression(C=C, max_iter=2000))
 
 
+def direct(model):
+    """text -> attack probability, equal to model.predict_proba([text])[0, 1] but without the pipeline's
+    per-call overhead (input validation, sparse hstack): two transforms and two sparse dot products."""
+    from scipy.special import expit
+    (_, words), (_, chars) = model[0].transformer_list
+    n = len(words.vocabulary_)
+    coef, b = model[-1].coef_[0], model[-1].intercept_[0]
+    w1, w2 = coef[:n], coef[n:]
+    return lambda text: float(expit(words.transform([text]).dot(w1)[0] + chars.transform([text]).dot(w2)[0] + b))
+
+
 def main():
     data = {s: load(s) for s in ["train", "validation", "test_clean"]}
     Xtr, ytr = data["train"]

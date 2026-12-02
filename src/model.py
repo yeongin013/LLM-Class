@@ -5,8 +5,11 @@ Run: python src/model.py [--models bert distilbert] [--seeds 13 42 2026]        
        (GQA: --models bert_gqa1 --name t2_exit_gqa1)
      python src/model.py --stage prune [--models ...] [--seeds ...]                  T3 token pruning
      python src/model.py --stage gqa [--seeds ...]                                   T4 GQA conversion (BERT)
-     python src/model.py --stage joint [--models ...] [--seeds ...]                  B0 + exit heads trained jointly
+     python src/model.py --stage joint [--models ...] [--seeds ...] [--alpha A]      B0 + exit heads trained jointly
        (then: --stage exit --models bert_joint distilbert_joint --name t2_exit_joint)
+       (--alpha A != 1 weighs layer j by j**A and writes <model>_a<A>_joint_s<seed>)
+     python src/model.py --stage trunc [--depths 1 2 3] [--seeds ...]                DistilBERT cut to its first k layers
+       (writes checkpoints/distilbert_k<k>_s<seed>, results/trunc/)
 Per run writes checkpoints/<model>_s<seed>/ (best epoch by validation macro F1; gitignored)
 and results/b0/<model>_s<seed>.json (per-epoch validation metrics, timing) plus validation probabilities.
 test_clean is never touched here; it is scored once in the final stage.
@@ -56,10 +59,11 @@ def predict(model, data):
     return probs
 
 
-def train(key, seed, model=None, epochs=EPOCHS, tag=None, out_sub="b0", joint=False):
+def train(key, seed, model=None, epochs=EPOCHS, tag=None, out_sub="b0", joint=False, alpha=1.0):
     """Fine-tune `key` from the hub, or continue training a given `model` (T4 uptraining).
     joint=True also trains a linear exit head on [CLS] after every layer but the last, with the PABEE-style
-    loss sum_j j * CE_j / sum_j j (deeper layers weigh more; the last term is the model's own head)."""
+    loss sum_j j^alpha * CE_j / sum_j j^alpha (alpha=1: deeper layers weigh more; alpha=0: uniform; the last
+    term is the model's own head)."""
     random.seed(seed)
     torch.manual_seed(seed)
     name = MODELS[key]
@@ -100,7 +104,7 @@ def train(key, seed, model=None, epochs=EPOCHS, tag=None, out_sub="b0", joint=Fa
                 out = model(**batch, output_hidden_states=True)
                 losses = [torch.nn.functional.cross_entropy(r(h[:, 0]), batch["labels"])
                           for r, h in zip(ramps, out.hidden_states[1:-1])] + [out.loss]
-                w = torch.arange(1, len(losses) + 1, device=DEVICE, dtype=torch.float32)
+                w = torch.arange(1, len(losses) + 1, device=DEVICE, dtype=torch.float32) ** alpha
                 ((w * torch.stack(losses)).sum() / w.sum()).backward()
                 torch.nn.utils.clip_grad_norm_(list(model.parameters()) + list(ramps.parameters()), 1.0)
             else:
@@ -130,6 +134,15 @@ def train(key, seed, model=None, epochs=EPOCHS, tag=None, out_sub="b0", joint=Fa
     with open(out / f"{tag}_val_probs.csv", "w", newline="") as f:
         csv.writer(f).writerows([["row", "label", "prob_attack"]] + [[i, y, f"{p:.6f}"] for i, (y, p) in enumerate(zip(yva, best_probs))])
     return run
+
+
+def truncated(k, seed):
+    """DistilBERT keeping only its first k pretrained layers: a fixed-depth model, no exit heads."""
+    torch.manual_seed(seed)  # the new classifier head is initialized here, before train() reseeds
+    model = AutoModelForSequenceClassification.from_pretrained(MODELS["distilbert"], num_labels=2)
+    model.distilbert.transformer.layer = model.distilbert.transformer.layer[:k]
+    model.config.n_layers = k
+    return model
 
 
 def summarize():
@@ -193,7 +206,7 @@ class EarlyExit:
         h = base.embeddings(input_ids=enc["input_ids"].to(self.device))
         for depth, layer in enumerate(layers, 1):
             h = layer(h)
-            if depth < len(layers):
+            if depth <= len(self.heads):  # heads = [] runs a fixed-depth model straight through
                 w, b = self.heads[depth - 1]
                 p = torch.sigmoid(h[0, 0] @ w + b).item()  # .item() syncs the device: part of the real cost
                 if max(p, 1 - p) >= self.tau:
@@ -557,10 +570,12 @@ def gqa(seeds, latency_seed=13, n_latency=500):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--stage", choices=["b0", "joint", "exit", "prune", "gqa"], default="b0")
+    ap.add_argument("--stage", choices=["b0", "joint", "trunc", "exit", "prune", "gqa"], default="b0")
     ap.add_argument("--models", nargs="+", default=list(MODELS))
     ap.add_argument("--seeds", nargs="+", type=int, default=[13, 42, 2026])
     ap.add_argument("--name", default="t2_exit", help="exit stage output name (results/<name>.json/.png)")
+    ap.add_argument("--alpha", type=float, default=1.0, help="joint stage: layer j loss weight is j**alpha")
+    ap.add_argument("--depths", nargs="+", type=int, default=[1, 2, 3], help="trunc stage: layers kept")
     args = ap.parse_args()
     if args.stage == "exit":
         early_exit(args.models, args.seeds, name=args.name)
@@ -571,7 +586,12 @@ if __name__ == "__main__":
     elif args.stage == "joint":
         for key in args.models:
             for seed in args.seeds:
-                train(key, seed, tag=f"{key}_joint_s{seed}", out_sub="joint", joint=True)
+                name = f"{key}_joint" if args.alpha == 1 else f"{key}_a{args.alpha:g}_joint"
+                train(key, seed, tag=f"{name}_s{seed}", out_sub="joint", joint=True, alpha=args.alpha)
+    elif args.stage == "trunc":
+        for k in args.depths:
+            for seed in args.seeds:
+                train("distilbert", seed, model=truncated(k, seed), tag=f"distilbert_k{k}_s{seed}", out_sub="trunc")
     else:
         for key in args.models:
             for seed in args.seeds:

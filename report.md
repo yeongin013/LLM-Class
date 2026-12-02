@@ -13,6 +13,9 @@
 - validation 분할을 20번 바꿔도 같은 후보가 뽑히고 결론이 유지된다(5.2절).
 - 가장 좋은 조합은 **TF-IDF → DistilBERT + early exit**다. 문장의 약 80%는 TF-IDF가 답하고, 나머지만 early exit를 붙인 DistilBERT가 처리한다.
 - 강의 기법 4가지 중 시간을 크게 줄인 것은 **early exit(T2)** 하나다. 동적 padding(T1)은 batch 처리량에서만 크다. token pruning(T3)과 GQA(T4)는 짧은 문장 batch 1 추론에서 효과가 거의 없다.
+- **후속 실험(6절, 2026-12-02)에서 권장 구성을 바꿨다.** 새 구성은 **TF-IDF → 1층 DistilBERT**다. 2단계 모델을 1층으로 잘라 fine-tuning하고, TF-IDF 확률이 한쪽 구간(약 0.1~0.5)에 든 문장만 보내고, TF-IDF를 sklearn pipeline 없이 직접 계산한다.
+  - check F1 0.986(위 조합 0.982, B0 0.980), MPS 0.39 ms로 위 조합(0.89 ms)보다 2.3배, B0 동적 padding보다 18.7배 빠르다.
+  - 이 구성은 `test_clean`을 본 뒤에 만들었다. 그래서 6절의 test 수치(F1 0.971)는 탐색 수치이고, 한 번만 평가한 공식 수치는 2절 그대로다.
 
 ## 2. 최종 평가 (`test_clean`, 1,985행, 한 번만 평가)
 
@@ -106,7 +109,7 @@ B0 대비 유의성 (`test_clean`):
 
 ## 5. 추가 검증 (2026-11-23)
 
-6절의 한계를 줄이려고 추가로 네 가지를 확인했다. 결론은 바뀌지 않았다.
+7절의 한계를 줄이려고 추가로 네 가지를 확인했다. 결론은 바뀌지 않았다.
 
 ### 5.1 지연 시간 반복 측정 (`python src/final.py latency_repeat` → `results/final/latency_repeat.json`)
 
@@ -176,7 +179,7 @@ B0 대비 유의성 (`test_clean`):
   | DistilBERT 동시 학습 + cascade | 0.968 | +1.53%p |
   | BERT 동시 학습 + exit | 0.956 | +0.38%p |
 
-- 정리: 정확도를 더 원하면 동시 학습이 낫고, 속도를 원하면 사후 exit head가 낫다. 1층 가중치를 키우는 손실 설계(예: 균등 가중)로 둘을 함께 얻을 수 있는지는 확인하지 않았다.
+- 정리: 정확도를 더 원하면 동시 학습이 낫고, 속도를 원하면 사후 exit head가 낫다. 1층 가중치를 키우는 손실 설계(예: 균등 가중)로 둘을 함께 얻을 수 있는지는 이 시점에 확인하지 않았다. 6.4절에서 확인했고, 균등 가중이 둘을 함께 얻는다.
 
 ### 5.4 짧고 우회적인 공격의 split별 분포 (`python src/final.py short_attacks` → `results/final/short_attacks.json`)
 
@@ -193,8 +196,122 @@ B0 대비 유의성 (`test_clean`):
 - 유형 비율 차이만으로는 하락이 설명되지 않는다. validation의 유형별 recall에 test의 비율을 적용하면 약 0.966으로, validation의 0.968과 거의 같다.
 - 결론: test의 짧은 우회 공격은 validation의 같은 유형보다 어렵다. validation만으로는 이 차이를 미리 알 수 없었다.
 
-## 6. 한계
+## 6. 후속 실험: 권장 구성 교체 (2026-12-02)
 
+2절의 최종 후보(TF-IDF → DistilBERT + early exit)에서 세 가지를 바꿨다. 주제인 "추론 비용 절감"은 그대로이고, 강의 기법만 쓴다는 제약은 두지 않았다.
+
+- **한쪽 전달 구간.** 기존 규칙은 TF-IDF 확신도 max(p, 1−p)가 t 미만인 문장을 보낸다. 구간으로 쓰면 (1−t, t)로 대칭이다. 새 규칙은 `lo < p < hi`인 문장만 보내고, `lo`와 `hi`를 따로 고른다.
+- **층을 자른 2단계 모델.** DistilBERT의 사전학습 층 중 앞 k개만 남기고 fine-tuning한다(`--stage trunc`, k = 1, 2, 3). 깊이가 고정이고 exit head가 없다.
+- **직접 계산하는 TF-IDF.** sklearn pipeline의 `predict_proba` 대신 vectorizer 두 개의 변환, 희소 내적, sigmoid만 실행한다(`tfidf.direct`). pipeline과의 확률 차이는 1e-9 미만이다.
+
+**이 절의 test 수치는 모두 탐색 수치다.** `test_clean`을 본 뒤에 만든 구성이기 때문이다. 설정 선택과 후보 비교는 validation의 tune/check 절반만으로 했다.
+
+### 6.1 결과 (`python src/final.py band` → `results/final/band.json`)
+
+- 절차는 2절과 같다. tune에서 `lo`, `hi`, 판정 threshold(, τ)를 고르고 check에서 평가한다.
+- 정확도는 tune/check 분할 20회 × seed 3개의 평균이다.
+- 지연 시간은 test 500문장, batch 1, seed 3개 설정의 평균이며, 측정 순서를 섞어 3회 반복한 평균이다.
+
+| 구성 | check F1 (± sd) | test F1 (탐색) | 공격 recall (test) | 보낸 비율 (test) | MPS | CPU 1스레드 |
+|---|---|---|---|---|---|---|
+| B0 BERT, 128 고정 padding | 0.980 | 0.953 | 0.926 | 100% | 10.10 ms | 24.65 ms |
+| B0 BERT, 동적 padding | 0.980 | 0.953 | 0.926 | 100% | 7.19 ms | 9.65 ms |
+| 2절 최종 후보 (DistilBERT+exit, 대칭, sklearn) | 0.982 ± 0.004 | 0.962 | 0.936 | 17% | 0.89 ms | 0.91 ms |
+| DistilBERT+exit, 한쪽 구간, 직접 TF-IDF | 0.986 ± 0.002 | 0.970 | 0.953 | 12% | 0.47 ms | 0.46 ms |
+| **1층 DistilBERT, 한쪽 구간, 직접 TF-IDF** | **0.986 ± 0.002** | **0.971** | 0.952 | 11% | **0.39 ms** | **0.35 ms** |
+| 2층 DistilBERT, 한쪽 구간, 직접 TF-IDF | 0.987 ± 0.002 | 0.971 | 0.953 | 13% | 0.54 ms | 0.56 ms |
+| 3층 DistilBERT, 한쪽 구간, 직접 TF-IDF | 0.989 ± 0.003 | 0.969 | 0.950 | 16% | 0.62 ms | 0.70 ms |
+
+- 2절의 선정 규칙(check에서 B0 − 0.5%p 이상인 후보 중 MPS 지연 시간이 가장 짧은 것)을 적용하면 **1층 구성이 뽑힌다.**
+- 1층 구성의 속도 향상: 2절 최종 후보 대비 2.3배(MPS). B0 동적 padding 대비 18.7배(MPS), 27배(CPU). 128 고정 padding 대비 26배(MPS), 70배(CPU).
+- 1층, 2층, 6층 + early exit의 check F1 차이(0.986~0.987)는 분할 간 편차(0.002) 안이다. 정확도를 잃지 않고 가장 얕은 모델을 쓸 수 있다.
+- 정상 FPR은 check에서 0.012(2절 후보)에서 0.014(1층 구성)로 조금 오른다. 공격 recall은 0.975에서 0.986으로 오른다.
+
+세 변경의 몫:
+
+| 변경 | 효과 |
+|---|---|
+| 한쪽 구간 (6층 + early exit) | check F1 +0.5%p, test F1 +0.7%p, 보낸 비율 17% → 12% |
+| 한쪽 구간 (1층, 2층) | check F1 +0.2~0.3%p, 보낸 비율 3~6%p 감소 |
+| 한쪽 구간 (3층) | F1 차이 없음, 보낸 비율 22% → 16% |
+| 직접 TF-IDF + 한쪽 구간 (같은 모델) | 0.89 → 0.47 ms. 대부분은 pipeline 호출 비용이 없어진 몫이다 |
+| 6층 + early exit → 1층 고정 | 0.47 → 0.39 ms, F1 같음 |
+
+- 한쪽 구간이 통하는 이유: TF-IDF가 공격이라고 본 문장(p ≥ 0.5)은 2단계 모델에 보내도 판정이 거의 나아지지 않는다. TF-IDF가 놓치는 것은 p가 낮은 공격이다. 4절의 "짧고 우회적인 공격"이 여기에 든다.
+- early exit가 필요 없어진 이유: 구간 안의 문장은 TF-IDF가 어려워한 문장이라 early exit도 깊이 내려간다(6.3절). 쉬운 문장을 걸러내는 일은 이미 TF-IDF가 한다.
+
+### 6.2 전달 구간 `lo`, `hi` (validation 전체, 1층 모델, 판정 threshold 0.5)
+
+F1 / 보낸 비율:
+
+| lo \ hi | 0.5 | 0.6 | 0.7 | 0.8 | 0.9 | 0.98 |
+|---|---|---|---|---|---|---|
+| 0.02 | 0.988 / 26% | 0.987 / 28% | 0.985 / 29% | 0.983 / 30% | 0.981 / 34% | 0.981 / 45% |
+| 0.05 | 0.988 / 14% | 0.987 / 15% | 0.985 / 16% | 0.983 / 18% | 0.981 / 22% | 0.981 / 33% |
+| 0.1 | **0.988 / 7%** | 0.987 / 8% | 0.985 / 10% | 0.984 / 11% | 0.982 / 15% | 0.981 / 26% |
+| 0.2 | 0.987 / 3% | 0.986 / 5% | 0.984 / 6% | 0.983 / 7% | 0.981 / 11% | 0.980 / 22% |
+| 0.3 | 0.983 / 1% | 0.982 / 3% | 0.980 / 4% | 0.979 / 6% | 0.977 / 9% | 0.976 / 20% |
+| 0.4 | 0.978 / 1% | 0.977 / 2% | 0.975 / 3% | 0.973 / 5% | 0.971 / 8% | 0.971 / 19% |
+
+- `hi`를 올리면 F1이 단조롭게 내려간다. p > 0.5인 문장을 보내면 비용만 늘고 정확도는 떨어진다.
+- `lo`는 0.02~0.2에서 F1이 평평하다. 0.1이면 문장의 7%만 보내고 같은 정확도를 낸다. 0.3부터는 놓치는 공격이 늘어 F1이 내려간다.
+- tune에서 가장 자주 뽑힌 구간은 (0.1, 0.5), (0.2, 0.5), (0.05, 0.5)다. 6층 DistilBERT에서도 같은 모양이다.
+
+### 6.3 층 수, epoch, τ (`python src/final.py sweep` → `results/final/sweep.json`)
+
+층 수 k와 epoch (validation F1, seed 3개 평균):
+
+| 모델 | 1 epoch | 2 epoch | 3 epoch |
+|---|---|---|---|
+| 1층 | 0.971 | 0.980 | 0.979 |
+| 2층 | 0.980 | 0.985 | 0.985 |
+| 3층 | 0.982 | 0.987 | 0.985 |
+
+- 1 epoch로는 부족하고 2 epoch에서 포화한다. 단독 정확도는 층이 많을수록 조금 높지만, cascade 안에서는 차이가 사라진다(6.1절).
+
+cascade 안의 τ (6층 DistilBERT + early exit, 구간 0.05~0.5, validation):
+
+| τ | 0.5 | 0.9 | 0.95 | 0.99 이상 |
+|---|---|---|---|---|
+| F1 | 0.976 | 0.986 | 0.988 | 0.990 |
+| 보낸 문장의 평균 깊이 | 1.0층 | 2.0층 | 2.4층 | 3.4층 이상 |
+
+- 보낸 문장은 어려운 문장이라 일찍 멈추면 손해다. 단독 early exit에서 고른 τ=0.9를 cascade 안에 그대로 쓰면 조금 이르다.
+
+클래스별 τ (공격 판정과 정상 판정의 exit 기준을 따로 둠, tune에서 "전체 실행 대비 0.5%p 이내에서 가장 얕은 값"을 선택):
+
+| 모델 | 기준 | 고른 값 (공격 / 정상) | check F1 | 평균 깊이 | 공격 recall |
+|---|---|---|---|---|---|
+| BERT | τ 하나 | 0.9 / 0.9 | 0.976 | 1.96층 | 0.963 |
+| BERT | τ 둘 | 0.8 / 0.9~0.95 | 0.975 | 1.67층 | 0.968 |
+| DistilBERT | τ 하나 | 0.9 / 0.9 | 0.978 | 1.51층 | 0.965 |
+| DistilBERT | τ 둘 | 0.7 / 0.9 | 0.975 | 1.35층 | 0.971 |
+
+- 고른 값은 비대칭이다. 공격 판정은 낮은 확신으로 멈춰도 되고, 정상 판정은 높은 확신이 필요하다.
+- 효과는 작다. 깊이가 10~14% 줄고 F1은 0.1~0.3%p 내려간다. 채택하지 않는다.
+
+### 6.4 동시 학습의 손실 가중 지수 α (`--stage joint --alpha` → `results/t2_exit_alpha.json`)
+
+5.3절의 손실 Σ j·CE_j / Σ j를 Σ j^α·CE_j / Σ j^α로 일반화했다. α=1이 5.3절의 설정, α=0이 균등 가중, α=−1이 얕은 층에 비중을 두는 설정이다. validation, seed 3개 평균이다.
+
+| 모델 | α | 1층 exit F1 | early exit F1 | 평균 깊이 | MPS (seed 13, median) |
+|---|---|---|---|---|---|
+| BERT | 1 | 0.524 | 0.980 | 2.9층 | 2.80 ms |
+| BERT | 0 | 0.893 | **0.981** | 1.8층 | 0.93 ms |
+| BERT | −1 | 0.967 | 0.975 | 1.1층 | 0.89 ms |
+| DistilBERT | 1 | 0.807 | 0.982 | 2.3층 | 1.55 ms |
+| DistilBERT | 0 | 0.938 | **0.983** | 1.4층 | 0.89 ms |
+| DistilBERT | −1 | 0.972 | 0.978 | 1.1층 | 0.87 ms |
+
+- **균등 가중(α=0)이 5.3절의 질문에 답한다.** 1층이 무너지지 않고, early exit F1은 α=1과 같거나 높으며, 평균 깊이가 줄어 BERT 기준 지연 시간이 약 3배 짧아진다.
+- α=−1은 거의 모든 문장이 1층에서 끝난다. 사실상 1층 모델이 되고 F1이 0.5%p 내려간다.
+- 이 표는 τ 선택과 평가가 같은 validation이고, 지연 시간은 seed 13 하나의 median이다. 낙관적인 수치다.
+- 권장 구성은 early exit를 쓰지 않으므로, α=0 모델로 cascade를 다시 평가하지는 않았다.
+
+## 7. 한계
+
+- **후속 실험(6절)의 test 수치:** `test_clean`을 본 뒤에 만든 구성이라 6절의 test F1은 탐색 수치다. 구성 선택은 check만으로 했지만, 보지 않은 새 test 집합으로 확인한 것은 아니다.
+- **1층 모델의 출발점:** 6절의 권장 구성은 DistilBERT의 사전학습 가중치에서 출발한다. 2절의 최종 후보와 마찬가지로 기준 모델(BERT)을 줄인 것이 아니다.
 - **지연 시간 측정 범위:** batch 1, 500문장, 한 장비(M4 Pro)에서만 쟀다. 측정 순서와 발열의 영향은 5.1에서 순서를 섞어 반복 측정해 줄였다.
 - **seed별 설정 차이:** tune 절반(1,050행)이 작아서 seed마다 고른 τ, 보내는 비율(0~35%), threshold(0.05~0.65)가 크게 다르다. 다만 5.2에서 보듯 F1이 넓은 범위에서 평평해서, 최종 결론에 주는 영향은 작다.
 - **선택 규칙 변경:** cascade의 보내는 비율 규칙은 원래 계획("0.5%p 이내에서 가장 싼 설정")에서 "tune F1이 가장 높은 값"으로 바꿨다. validation에서는 TF-IDF 단독이 B0와 0.5%p 이내라서, 원래 규칙으로는 TF-IDF 단독이 선택되기 때문이다. 근거는 단계 4 곡선이다.
@@ -203,7 +320,7 @@ B0 대비 유의성 (`test_clean`):
 - **T2 실험 범위:** 최종 후보는 exit head를 B0 학습 뒤 따로 붙인 방식이다. 함께 학습하는 방식(5.3)은 test를 본 뒤에 추가한 탐색이라 최종 비교에 넣지 않았다.
 - **유형 정의:** 5.4의 "짧고 우회적인 공격"은 단어 수와 키워드 목록으로 정한 휴리스틱이다. 사람이 하나하나 분류한 것이 아니다.
 
-## 7. 재현
+## 8. 재현
 
 ```bash
 .venv/bin/python src/prepare_data.py
@@ -223,4 +340,11 @@ B0 대비 유의성 (`test_clean`):
 .venv/bin/python src/model.py --stage joint
 .venv/bin/python src/model.py --stage exit --models bert_joint distilbert_joint --name t2_exit_joint
 .venv/bin/python -c "import sys; sys.path.insert(0, 'src'); import final; final.resplit(families=['bert', 'bert_joint', 'distilbert_joint'], name='resplit_joint')"
+# 후속 실험 (6절)
+.venv/bin/python src/model.py --stage trunc                                     # 1~3층 DistilBERT
+.venv/bin/python src/final.py band                                              # 6.1, 6.2
+.venv/bin/python src/final.py sweep                                             # 6.3
+.venv/bin/python src/model.py --stage joint --alpha 0
+.venv/bin/python src/model.py --stage joint --alpha -1
+.venv/bin/python src/model.py --stage exit --models bert_joint distilbert_joint bert_a0_joint distilbert_a0_joint bert_a-1_joint distilbert_a-1_joint --name t2_exit_alpha
 ```
